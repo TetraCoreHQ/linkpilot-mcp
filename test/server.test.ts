@@ -263,7 +263,7 @@ describe("the other tools hit the right routes", () => {
             status: "active",
             expires_at: null,
             burn_after_read: true,
-            burn_after_views: null,
+            burn_after_views: 1,
             view_count: 0,
             passphrase_protected: false,
             created_at: "2026-09-29T00:00:00Z",
@@ -389,5 +389,32 @@ describe("errors tell the assistant what to do next", () => {
     // An assistant handed "[object Object]" has nothing to report to anyone.
     expect(describeError({ weird: true })).not.toContain("[object Object]");
     expect(describeError({ weird: true })).toContain("weird");
+  });
+});
+
+describe("create_secret_link: max_views", () => {
+  it("maps 1 and unlimited onto burn_after_read, which every SDK version sends", async () => {
+    const one = await harness(() => ({ status: 201, body: SECRET_RESPONSE }));
+    const r1 = await one.call("create_secret_link", { secret: "x", max_views: 1 });
+    expect(one.calls[0]?.body?.burn_after_read).toBe(true);
+    expect(r1.text).toContain("Destroyed after the first view.");
+
+    const many = await harness(() => ({ status: 201, body: { ...SECRET_RESPONSE, burn_after_read: false } }));
+    const r2 = await many.call("create_secret_link", { secret: "x", max_views: "unlimited" });
+    expect(many.calls[0]?.body?.burn_after_read).toBe(false);
+    expect(r2.text).toContain("No view limit");
+  });
+
+  it("never sends burn_after_read false for a bounded count, so an older SDK cannot widen it", async () => {
+    const h = await harness(() => ({ status: 201, body: SECRET_RESPONSE }));
+    await h.call("create_secret_link", { secret: "x", max_views: 3 });
+    expect(h.calls[0]?.body?.burn_after_read).not.toBe(false);
+  });
+
+  it("rejects out-of-range counts and a burn_after_read that disagrees", async () => {
+    const h = await harness(() => ({ status: 201, body: SECRET_RESPONSE }));
+    expect((await h.call("create_secret_link", { secret: "x", max_views: 11 })).isError).toBe(true);
+    expect((await h.call("create_secret_link", { secret: "x", max_views: 3, burn_after_read: true })).isError).toBe(true);
+    expect(h.calls).toHaveLength(0);
   });
 });

@@ -25,6 +25,7 @@
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { LinkPilot } from "@uselinkpilot/sdk";
+import type { CreatedSecret, CreateSecretInput } from "@uselinkpilot/sdk";
 import { z } from "zod";
 import { describeError } from "./errors.js";
 
@@ -79,6 +80,40 @@ export function parseTtl(input: string | undefined): number | undefined {
   );
 }
 
+/**
+ * `max_views` wins; `burn_after_read` is the older spelling and must agree
+ * with it. Returns 1..10, or null for no view limit, or undefined when neither
+ * was given (the API then applies its default of 1).
+ */
+export function resolveMaxViews(
+  maxViews: number | "unlimited" | undefined,
+  burnAfterRead: boolean | undefined,
+): number | null | undefined {
+  const fromMax = maxViews === undefined ? undefined : maxViews === "unlimited" ? null : maxViews;
+  if (fromMax === undefined) {
+    return burnAfterRead === undefined ? undefined : burnAfterRead ? 1 : null;
+  }
+  if (burnAfterRead !== undefined && burnAfterRead !== (fromMax === 1)) {
+    throw new Error(
+      "burn_after_read and max_views disagree: burn_after_read true means max_views 1. Send only max_views.",
+    );
+  }
+  return fromMax;
+}
+
+/**
+ * `maxViews` needs @uselinkpilot/sdk with max_views support. `burnAfterRead`
+ * is sent alongside only where it means the same thing (1 or unlimited), so
+ * an older SDK that drops `maxViews` falls back to the API default of one
+ * view, never to more views than were asked for.
+ */
+function viewsInput(views: number | null | undefined): Record<string, unknown> {
+  if (views === undefined) return {};
+  if (views === 1) return { maxViews: 1, burnAfterRead: true };
+  if (views === null) return { maxViews: null, burnAfterRead: false };
+  return { maxViews: views };
+}
+
 export function createServer(client: LinkPilot): McpServer {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
 
@@ -105,10 +140,17 @@ export function createServer(client: LinkPilot): McpServer {
           .string()
           .optional()
           .describe('How long until it expires: "30m", "2h", "7d", or a number of seconds.'),
+        max_views: z
+          .union([z.number().int().min(1).max(10), z.literal("unlimited")])
+          .optional()
+          .describe(
+            'How many times it can be opened before it is destroyed: 1 to 10, or "unlimited" ' +
+              "(until it expires). Default 1. Raise it only if asked.",
+          ),
         burn_after_read: z
           .boolean()
           .optional()
-          .describe("Destroy it after the first view. Default true. Set false only if asked."),
+          .describe("Older form of max_views: true is 1 view, false is no view limit. Prefer max_views."),
         passphrase: z
           .string()
           .optional()
@@ -127,14 +169,18 @@ export function createServer(client: LinkPilot): McpServer {
     async (args) =>
       attempt(async () => {
         const ttl = parseTtl(args.expires_in);
-        const created = await client.secrets.create({
+        const views = resolveMaxViews(args.max_views, args.burn_after_read);
+        const created = (await client.secrets.create({
           secret: args.secret,
           ...(ttl !== undefined ? { ttlSeconds: ttl } : {}),
-          ...(args.burn_after_read !== undefined
-            ? { burnAfterRead: args.burn_after_read }
-            : {}),
+          ...viewsInput(views),
           ...(args.passphrase !== undefined ? { passphrase: args.passphrase } : {}),
-        });
+        } as CreateSecretInput)) as CreatedSecret & { maxViews?: number | null };
+        const maxViews = created.maxViews !== undefined
+          ? created.maxViews
+          : created.burnAfterRead
+            ? 1
+            : null;
 
         const lines = [
           "Secret link created. Send this URL, complete and unaltered:",
@@ -142,9 +188,11 @@ export function createServer(client: LinkPilot): McpServer {
           created.shareUrl,
           "",
           `id: ${created.id}  (use it to revoke; it cannot reveal the secret)`,
-          created.burnAfterRead
+          maxViews === 1
             ? "Destroyed after the first view."
-            : "Not burn-after-read: it can be opened more than once until it expires.",
+            : maxViews === null
+              ? "No view limit: it can be opened any number of times until it expires."
+              : `Destroyed after ${maxViews} views.`,
           created.expiresAt ? `Expires ${created.expiresAt}.` : "No expiry set.",
         ];
         if (args.passphrase !== undefined) {
@@ -282,7 +330,11 @@ export function createServer(client: LinkPilot): McpServer {
           const bits = [
             `status ${s.status}`,
             `${s.view_count} view${s.view_count === 1 ? "" : "s"}`,
-            s.burn_after_read ? "burn after read" : "multi-view",
+            s.burn_after_views === 1
+              ? "burn after read"
+              : s.burn_after_views === null
+                ? "no view limit"
+                : `up to ${s.burn_after_views} views`,
           ];
           if (s.passphrase_protected) bits.push("passphrase");
           if (s.expires_at) bits.push(`expires ${s.expires_at}`);

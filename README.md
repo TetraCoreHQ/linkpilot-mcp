@@ -114,8 +114,13 @@ it will not nag about those.
 |---|---|
 | `secret` | The text to protect. Required. |
 | `expires_in` | `"30m"`, `"2h"`, `"7d"`, or seconds. Optional. |
-| `burn_after_read` | Default true. |
+| `max_views` | 1 to 10, or `"unlimited"` (until it expires). Default 1. |
+| `burn_after_read` | Older form of `max_views`: `true` is 1, `false` is no limit. Must agree with `max_views` if both are sent. |
 | `passphrase` | A second factor the recipient must type. Any signed-in plan. |
+
+`max_views` values other than 1 and `"unlimited"` need `@uselinkpilot/sdk`
+with `maxViews` support. With an older SDK the secret falls back to one view,
+never to more views than you asked for.
 
 A passphrase is mixed into the key *and* sent as a salted verifier (PBKDF2 then
 HKDF, derived by the SDK), so the server can refuse to hand over the ciphertext
