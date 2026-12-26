@@ -7,6 +7,8 @@ destroy themselves, and the text is encrypted before it leaves this process.
 This is an [MCP](https://modelcontextprotocol.io) server that exposes them as
 tools, alongside short links.
 
+Product: <https://uselinkpilot.com> · Docs and API reference: <https://uselinkpilot.com/developers>
+
 ```
 npx -y @uselinkpilot/mcp
 ```
