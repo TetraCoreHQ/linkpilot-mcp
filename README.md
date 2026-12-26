@@ -158,6 +158,12 @@ Tests run a real MCP `Client` against a real server over an in-memory
 transport, with only the network stubbed, so the input schemas and the result
 envelope are exercised the way a real host exercises them.
 
+## Try it on Glama
+
+[![LinkPilot MCP server](https://glama.ai/mcp/servers/TetraCoreHQ/linkpilot-mcp/badges/score.svg)](https://glama.ai/mcp/servers/TetraCoreHQ/linkpilot-mcp)
+
+The [Glama listing](https://glama.ai/mcp/servers/TetraCoreHQ/linkpilot-mcp) lets you browse the server's tools and check its quality score before you install it, and test it online with the [MCP Inspector](https://glama.ai/mcp/inspector).
+
 ## Licence
 
 MIT
