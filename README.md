@@ -7,6 +7,8 @@ destroy themselves, and the text is encrypted before it leaves this process.
 This is an [MCP](https://modelcontextprotocol.io) server that exposes them as
 tools, alongside short links.
 
+Product: <https://uselinkpilot.com> · Docs and API reference: <https://uselinkpilot.com/developers>
+
 ```
 npx -y @uselinkpilot/mcp
 ```
@@ -155,6 +157,12 @@ npm test
 Tests run a real MCP `Client` against a real server over an in-memory
 transport, with only the network stubbed, so the input schemas and the result
 envelope are exercised the way a real host exercises them.
+
+## Try it on Glama
+
+[![LinkPilot MCP server](https://glama.ai/mcp/servers/TetraCoreHQ/linkpilot-mcp/badges/score.svg)](https://glama.ai/mcp/servers/TetraCoreHQ/linkpilot-mcp)
+
+The [Glama listing](https://glama.ai/mcp/servers/TetraCoreHQ/linkpilot-mcp) lets you browse the server's tools and check its quality score before you install it, and test it online with the [MCP Inspector](https://glama.ai/mcp/inspector).
 
 ## Licence
 
