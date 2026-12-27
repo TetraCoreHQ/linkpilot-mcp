@@ -30,7 +30,7 @@ import { z } from "zod";
 import { describeError } from "./errors.js";
 
 export const SERVER_NAME = "linkpilot";
-export const SERVER_VERSION = "0.1.0";
+export const SERVER_VERSION = "0.1.6";
 
 /** A tool result. `isError` is what tells the assistant not to trust the text. */
 type Result = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
