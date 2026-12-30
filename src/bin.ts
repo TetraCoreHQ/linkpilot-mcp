@@ -16,6 +16,7 @@
  */
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { LinkPilot, API_KEY_PREFIX } from "@uselinkpilot/sdk";
+import { createPagesClient } from "./pages.js";
 import { createServer, SERVER_NAME, SERVER_VERSION } from "./server.js";
 
 const ENV_KEY = "LINKPILOT_API_KEY";
@@ -49,8 +50,8 @@ function readApiKey(env: NodeJS.ProcessEnv): string {
 }
 
 async function main(): Promise<void> {
-  const client = new LinkPilot({ apiKey: readApiKey(process.env) });
-  const server = createServer(client);
+  const apiKey = readApiKey(process.env);
+  const server = createServer(new LinkPilot({ apiKey }), createPagesClient({ apiKey }));
 
   await server.connect(new StdioServerTransport());
 

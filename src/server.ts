@@ -28,9 +28,10 @@ import { LinkPilot } from "@uselinkpilot/sdk";
 import type { CreatedSecret, CreateSecretInput } from "@uselinkpilot/sdk";
 import { z } from "zod";
 import { describeError } from "./errors.js";
+import type { PagesClient, PageSummary, UpdatePageBody } from "./pages.js";
 
 export const SERVER_NAME = "linkpilot";
-export const SERVER_VERSION = "0.1.6";
+export const SERVER_VERSION = "0.1.7";
 
 /** A tool result. `isError` is what tells the assistant not to trust the text. */
 type Result = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
@@ -114,7 +115,12 @@ function viewsInput(views: number | null | undefined): Record<string, unknown> {
   return { maxViews: views };
 }
 
-export function createServer(client: LinkPilot): McpServer {
+/**
+ * `pages` is separate because the SDK client cannot reach /pages yet and does
+ * not expose its API key. Without it the page tools are not registered, so an
+ * existing caller of createServer(client) is unaffected.
+ */
+export function createServer(client: LinkPilot, pages?: PagesClient): McpServer {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
 
   server.registerTool(
@@ -411,5 +417,229 @@ export function createServer(client: LinkPilot): McpServer {
       }),
   );
 
+  if (pages) registerPageTools(server, pages);
+
   return server;
+}
+
+const pageTitle = z.string().min(1).max(200);
+const pageMarkdown = z.string().min(1).max(100_000);
+const pageExpiry = z.iso.datetime({ offset: true });
+const pageId = z.string().min(1).describe("The page's id, from create_page or list_pages.");
+
+const MARKDOWN_RULES =
+  "Raw HTML and scripts are not rendered. Links must be http(s), mailto or tel. " +
+  "Images need an https address; there is no upload.";
+
+/** The facts about a page worth repeating after any call that returns one. */
+function pageFacts(p: PageSummary): string {
+  const bits = [
+    `state ${p.state}`,
+    `${p.view_count} view${p.view_count === 1 ? "" : "s"}`,
+    p.expires_at ? `expires ${p.expires_at}` : "no expiry",
+  ];
+  if (p.scan_status !== "clean") bits.push(`link check ${p.scan_status}`);
+  return `id ${p.id}\n  ${bits.join(" | ")}`;
+}
+
+function registerPageTools(server: McpServer, pages: PagesClient): void {
+  server.registerTool(
+    "create_page",
+    {
+      title: "Create a page from Markdown",
+      description:
+        "Publish Markdown as a clean, mobile-friendly web page and get back a short share URL. " +
+        "Use it for anything too long or too structured for a text message: a report, a long " +
+        "email, notes, a table. Give the user the URL from the result. " +
+        "A page is NOT private: search engines are told not to index it, but anyone with the " +
+        "link can read it. Never put a password, API key or other secret in a page; use " +
+        "create_secret_link for that. " +
+        MARKDOWN_RULES +
+        " Expiry depends on the plan: Free keeps a page up to 7 days, Pro up to 90, Team up to " +
+        "365; agency and enterprise plans need no expiry. With no expiry given, the page gets " +
+        "the plan's maximum. Every address the page links to is checked first, and the page is " +
+        "not created if one is flagged as unsafe.",
+      inputSchema: {
+        title: pageTitle.describe("The page title, 1 to 200 characters."),
+        markdown: pageMarkdown.describe(
+          `The page content as Markdown, 1 to 100,000 characters. ${MARKDOWN_RULES}`,
+        ),
+        expires_in_days: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("Days until the page expires. Send this or expires_at, not both."),
+        expires_at: pageExpiry
+          .optional()
+          .describe(
+            'Exact expiry in the future, ISO 8601 with a time zone, for example "2027-03-01T17:00:00Z". ' +
+              "Send this or expires_in_days, not both.",
+          ),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      attempt(async () => {
+        if (args.expires_at !== undefined && args.expires_in_days !== undefined) {
+          throw new Error("Send expires_at or expires_in_days, not both.");
+        }
+        const page = await pages.create({
+          title: args.title,
+          markdown: args.markdown,
+          ...(args.expires_at !== undefined ? { expires_at: args.expires_at } : {}),
+          ...(args.expires_in_days !== undefined ? { expires_in_days: args.expires_in_days } : {}),
+        });
+        return (
+          `Page created. Give the user this URL:\n\n${page.url}\n\n${pageFacts(page)}\n\n` +
+          "Anyone with the link can read it."
+        );
+      }),
+  );
+
+  server.registerTool(
+    "list_pages",
+    {
+      title: "List pages",
+      description:
+        "List the Markdown pages on the account with their URL, state, view count and expiry. " +
+        "The Markdown is not included; use get_page to read it.",
+      inputSchema: {
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("How many to return. Default 20."),
+        cursor: z
+          .string()
+          .optional()
+          .describe("Cursor from a previous call, to fetch the next page of results."),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      attempt(async () => {
+        const result = await pages.list({
+          limit: args.limit ?? 20,
+          ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
+        });
+        const more = result.next_cursor
+          ? `\n\nMore available. Next cursor: ${result.next_cursor}`
+          : "";
+        if (result.data.length === 0 && !more) return "No pages to show.";
+        return result.data.map((p) => `${p.url}  ${p.title}\n${pageFacts(p)}`).join("\n\n") + more;
+      }),
+  );
+
+  server.registerTool(
+    "get_page",
+    {
+      title: "Get a page",
+      description:
+        "Read one page: its URL, title, state, view count, expiry and full Markdown. " +
+        "Call it before update_page when changing part of a page, because an update replaces " +
+        "the whole Markdown.",
+      inputSchema: { id: pageId },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      attempt(async () => {
+        const p = await pages.get(args.id);
+        const viewed = p.last_viewed_at ? `\n  last viewed ${p.last_viewed_at}` : "";
+        return `${p.url}  ${p.title}\n${pageFacts(p)}${viewed}\n\nMarkdown:\n\n${p.markdown}`;
+      }),
+  );
+
+  server.registerTool(
+    "update_page",
+    {
+      title: "Update a page",
+      description:
+        "Change a page's title, Markdown or expiry, or pause and resume it. The URL stays the " +
+        "same. Send only the fields to change. New Markdown REPLACES the whole page, so call " +
+        "get_page first to edit part of it. " +
+        MARKDOWN_RULES +
+        " A content edit checks every address the page links to again: if one is flagged as " +
+        "unsafe the call fails and the page is taken offline until an edit passes, so tell the " +
+        "user and fix the link. Anyone with the link can read the page, so never add a secret.",
+      inputSchema: {
+        id: pageId,
+        title: pageTitle.optional().describe("New title, 1 to 200 characters."),
+        markdown: pageMarkdown
+          .optional()
+          .describe("The complete new Markdown, 1 to 100,000 characters. Replaces the old content."),
+        expires_at: pageExpiry
+          .nullable()
+          .optional()
+          .describe(
+            "New expiry in the future, ISO 8601 with a time zone. null asks for no expiry, " +
+              "subject to the plan's maximum.",
+          ),
+        status: z
+          .enum(["active", "paused"])
+          .optional()
+          .describe('"paused" takes the page offline; "active" puts it back.'),
+      },
+      annotations: {
+        readOnlyHint: false,
+        // The previous Markdown is overwritten and this server cannot restore it.
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      attempt(async () => {
+        const body: UpdatePageBody = {
+          ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(args.markdown !== undefined ? { markdown: args.markdown } : {}),
+          ...(args.expires_at !== undefined ? { expires_at: args.expires_at } : {}),
+          ...(args.status !== undefined ? { status: args.status } : {}),
+        };
+        if (Object.keys(body).length === 0) {
+          throw new Error("Nothing to change. Send title, markdown, expires_at or status.");
+        }
+        const page = await pages.update(args.id, body);
+        return `Page updated:\n\n${page.url}\n\n${page.title}\n${pageFacts(page)}`;
+      }),
+  );
+
+  server.registerTool(
+    "delete_page",
+    {
+      title: "Delete a page",
+      description:
+        "Delete a page so its URL stops working. This server cannot undo it. To take a page " +
+        "offline for a while, use update_page with status paused instead.",
+      inputSchema: { id: pageId },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      attempt(async () => {
+        await pages.delete(args.id);
+        return `Page ${args.id} deleted. Its URL no longer works.`;
+      }),
+  );
 }

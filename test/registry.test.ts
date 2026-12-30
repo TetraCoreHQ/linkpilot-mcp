@@ -11,6 +11,8 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
+import { SERVER_VERSION } from "../src/server.js";
+
 const ROOT = path.resolve(__dirname, "..");
 const read = (f: string) => JSON.parse(readFileSync(path.join(ROOT, f), "utf8"));
 
@@ -35,6 +37,7 @@ describe("official MCP registry metadata", () => {
     expect(p.identifier).toBe(pkg.name);
     expect(p.version).toBe(pkg.version);
     expect(server.version).toBe(pkg.version);
+    expect(SERVER_VERSION).toBe(pkg.version);
   });
 
   it("declares the one environment variable the server cannot start without", () => {
