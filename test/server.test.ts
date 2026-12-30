@@ -91,11 +91,13 @@ describe("the tool surface a client actually sees", () => {
       "create_short_link",
       "delete_page",
       "get_page",
+      "get_page_analytics",
       "list_links",
       "list_pages",
       "list_secrets",
       "revoke_secret",
       "update_page",
+      "upload_page_image",
       "whoami",
     ]);
   });

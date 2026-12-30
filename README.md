@@ -101,8 +101,10 @@ server, and never echoed — not in a log line, not in an error, not truncated.
 | `create_page` | Publish Markdown as a web page and return a short share URL |
 | `list_pages` | List pages with their state, views and expiry |
 | `get_page` | Read one page, including its Markdown |
-| `update_page` | Change a page's title, Markdown or expiry, or pause it |
+| `update_page` | Change a page's title, Markdown, expiry, custom domain or passphrase, or pause it |
 | `delete_page` | Delete a page so its URL stops working |
+| `get_page_analytics` | Views, visitors, countries, referrers and devices for one page |
+| `upload_page_image` | Host an image and return a Markdown snippet for a page |
 | `list_secrets` | Secret **metadata** only: status, views, expiry |
 | `revoke_secret` | Destroy a secret link immediately |
 | `whoami` | Plan, limits, usage and remaining rate budget |
@@ -113,7 +115,7 @@ above structural rather than a promise.
 
 `revoke_secret`, `delete_page` and `update_page` (which overwrites the old
 content) are annotated `destructiveHint`, so a well-behaved client will confirm
-before calling them. The five read-only tools are annotated as such, so it will
+before calling them. The six read-only tools are annotated as such, so it will
 not nag about those.
 
 ### `create_secret_link`
@@ -147,14 +149,21 @@ anything too long or too structured for a text message.
 | `markdown` | 1 to 100,000 characters. Required. |
 | `expires_in_days` | Whole days, 1 or more. Optional. |
 | `expires_at` | An exact time, ISO 8601 with a time zone. Optional. Send this or `expires_in_days`, not both. |
+| `domain` | Hostname of a verified custom domain in your workspace. Optional. |
+| `passphrase` | 4 to 128 characters that readers must type to open the page. Optional. |
 
 **A page is not private.** It is marked as not for indexing, but anyone with the
-link can read it, and unlike a secret link it is not end-to-end encrypted. Put
-passwords and keys in `create_secret_link`.
+link can read it unless you set a passphrase. Unlike a secret link, it is not
+end-to-end encrypted, even with a passphrase. Put passwords and keys in
+`create_secret_link`.
+
+A page on a custom domain also keeps its `shrd.link` address. The path is always
+generated. The passphrase is never returned by the API or shown in a tool result,
+so keep a copy.
 
 - Raw HTML and scripts are not rendered.
 - Links must be `http(s)`, `mailto` or `tel`.
-- Images load from an `https` address. There is no upload.
+- Images load from an `https` address. Use `upload_page_image` to host a file.
 - Every address a page links to is checked when the page is created or its
   content is edited. If one is flagged as unsafe, a new page is not created, and
   an edited page goes offline until an edit passes.
@@ -169,8 +178,41 @@ passwords and keys in `create_secret_link`.
 With no expiry given, a page gets the plan's maximum.
 
 `update_page` takes the page `id` and any of `title`, `markdown`, `expires_at`
-(or `null`) and `status` (`"active"` or `"paused"`). New Markdown replaces the
-whole page.
+(or `null`), `status` (`"active"` or `"paused"`), `domain` (`null` detaches it) and
+`passphrase` (`null` removes it). New Markdown replaces the whole page.
+
+### `get_page_analytics`
+
+| argument | |
+|---|---|
+| `id` | The page id. Required. |
+| `days` | 1 to 365. Default 30. |
+
+Returns a summary and the raw JSON, with views and visitors for each day. Your
+plan sets how far back it goes. Free has 7 days.
+
+### `upload_page_image`
+
+| argument | |
+|---|---|
+| `path` | Path of an image file on the machine running this server. |
+| `data_base64` | The image as base64. Send this or `path`, not both. |
+| `filename` | Used for the alt text. Optional. Defaults to the name in `path`. |
+
+Accepts PNG, JPEG, GIF or WebP up to 5 MB. The type is read from the file's
+content, and SVG is refused. Both checks run before anything is sent.
+
+The result includes a Markdown snippet to put in the page. An image that no page
+uses is deleted after about a day. Anyone with the image URL can see the image,
+even if the page has a passphrase. Images count toward your workspace's file
+storage.
+
+### API key scopes for pages
+
+`list_pages`, `get_page` and `get_page_analytics` need the `pages.read` scope.
+`create_page`, `update_page`, `delete_page` and `upload_page_image` need
+`pages.write`. You choose scopes when you create a key in the LinkPilot dashboard,
+under API keys.
 
 ## Verifying the encryption
 

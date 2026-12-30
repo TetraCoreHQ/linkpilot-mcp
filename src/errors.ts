@@ -8,11 +8,33 @@
  */
 import { LinkPilotApiError } from "@uselinkpilot/sdk";
 
+/**
+ * True for a key whose scopes do not cover the route. SDK 0.2.0 does not know
+ * the `forbidden` code and reports it as unknown_error, so the body decides.
+ */
+function isForbidden(err: LinkPilotApiError): boolean {
+  const body = err.body as { error?: { code?: unknown } } | null | undefined;
+  return err.status === 403 && body?.error?.code === "forbidden";
+}
+
 export function describeError(err: unknown): string {
   if (err instanceof LinkPilotApiError) {
-    const lines = [`LinkPilot API error (${err.code}, HTTP ${err.status}): ${err.message}`];
+    const forbidden = isForbidden(err);
+    const code = forbidden ? "forbidden" : err.code;
+    const lines = [`LinkPilot API error (${code}, HTTP ${err.status}): ${err.message}`];
 
-    if (err.code === "unauthorized") {
+    if (forbidden) {
+      const scope = /\bpages\.(?:read|write)\b/.exec(err.message)?.[0];
+      lines.push(
+        (scope
+          ? `The API key is valid but does not have the ${scope} scope. `
+          : "The API key is valid but its scopes do not allow this. ") +
+          "Scopes are chosen when a key is created in the LinkPilot dashboard, under API keys " +
+          "(https://uselinkpilot.com/app/api-keys). Ask the user to create a key with " +
+          `${scope ? `the ${scope} scope` : "the scope this needs"} and set it as the ` +
+          "LINKPILOT_API_KEY environment variable of this MCP server; do not retry.",
+      );
+    } else if (err.code === "unauthorized") {
       lines.push(
         "The API key is missing, malformed or revoked. Keys start with `lp_live_` " +
           "and are created at https://uselinkpilot.com/app/api-keys, then set as " +
