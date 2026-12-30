@@ -15,6 +15,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { LinkPilot, API_KEY_PREFIX } from "@uselinkpilot/sdk";
 import * as crypto from "@uselinkpilot/sdk/crypto";
 import { createServer, parseTtl } from "../src/server.js";
+import { createPagesClient } from "../src/pages.js";
 import { describeError } from "../src/errors.js";
 
 const KEY = `${API_KEY_PREFIX}0123456789abcdef0123456789abcdef`;
@@ -50,7 +51,10 @@ async function harness(script: Script) {
     });
   }) as unknown as typeof globalThis.fetch;
 
-  const server = createServer(new LinkPilot({ apiKey: KEY, fetch }));
+  const server = createServer(
+    new LinkPilot({ apiKey: KEY, fetch }),
+    createPagesClient({ apiKey: KEY, fetch }),
+  );
   const client = new Client({ name: "test", version: "0" });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
@@ -82,11 +86,16 @@ describe("the tool surface a client actually sees", () => {
     const { client } = await harness(() => ({ body: {} }));
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
     expect(names).toEqual([
+      "create_page",
       "create_secret_link",
       "create_short_link",
+      "delete_page",
+      "get_page",
       "list_links",
+      "list_pages",
       "list_secrets",
       "revoke_secret",
+      "update_page",
       "whoami",
     ]);
   });

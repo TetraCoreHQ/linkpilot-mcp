@@ -5,7 +5,7 @@ Give an AI assistant a safe way to hand someone a credential.
 [LinkPilot](https://uselinkpilot.com) secret links open **once** and then
 destroy themselves, and the text is encrypted before it leaves this process.
 This is an [MCP](https://modelcontextprotocol.io) server that exposes them as
-tools, alongside short links.
+tools, alongside short links and pages hosted from Markdown.
 
 Product: <https://uselinkpilot.com> · Docs and API reference: <https://uselinkpilot.com/developers>
 
@@ -98,6 +98,11 @@ server, and never echoed — not in a log line, not in an error, not truncated.
 | `create_secret_link` | Encrypt text locally and return a one-time URL |
 | `create_short_link` | Shorten a URL, with click tracking |
 | `list_links` | List short links and their click counts |
+| `create_page` | Publish Markdown as a web page and return a short share URL |
+| `list_pages` | List pages with their state, views and expiry |
+| `get_page` | Read one page, including its Markdown |
+| `update_page` | Change a page's title, Markdown or expiry, or pause it |
+| `delete_page` | Delete a page so its URL stops working |
 | `list_secrets` | Secret **metadata** only: status, views, expiry |
 | `revoke_secret` | Destroy a secret link immediately |
 | `whoami` | Plan, limits, usage and remaining rate budget |
@@ -106,9 +111,10 @@ server, and never echoed — not in a log line, not in an error, not truncated.
 no route that returns a payload or a key, which is what makes the guarantee
 above structural rather than a promise.
 
-`revoke_secret` is annotated `destructiveHint`, so a well-behaved client will
-confirm before calling it. The three read-only tools are annotated as such, so
-it will not nag about those.
+`revoke_secret`, `delete_page` and `update_page` (which overwrites the old
+content) are annotated `destructiveHint`, so a well-behaved client will confirm
+before calling them. The five read-only tools are annotated as such, so it will
+not nag about those.
 
 ### `create_secret_link`
 
@@ -129,6 +135,42 @@ HKDF, derived by the SDK), so the server can refuse to hand over the ciphertext
 at all. The passphrase itself is never
 transmitted. Send it over a different channel from the link, or it adds
 nothing.
+
+### `create_page`
+
+Turns Markdown into a mobile-friendly page at `https://shrd.link/<slug>`, for
+anything too long or too structured for a text message.
+
+| argument | |
+|---|---|
+| `title` | 1 to 200 characters. Required. |
+| `markdown` | 1 to 100,000 characters. Required. |
+| `expires_in_days` | Whole days, 1 or more. Optional. |
+| `expires_at` | An exact time, ISO 8601 with a time zone. Optional. Send this or `expires_in_days`, not both. |
+
+**A page is not private.** It is marked as not for indexing, but anyone with the
+link can read it, and unlike a secret link it is not end-to-end encrypted. Put
+passwords and keys in `create_secret_link`.
+
+- Raw HTML and scripts are not rendered.
+- Links must be `http(s)`, `mailto` or `tel`.
+- Images load from an `https` address. There is no upload.
+- Every address a page links to is checked when the page is created or its
+  content is edited. If one is flagged as unsafe, a new page is not created, and
+  an edited page goes offline until an edit passes.
+
+| plan | live pages | kept for up to |
+|---|---|---|
+| Free | 10 | 7 days |
+| Pro | 250 | 90 days |
+| Team | 1,000 | 365 days |
+| Agency, Enterprise | unlimited | no expiry needed |
+
+With no expiry given, a page gets the plan's maximum.
+
+`update_page` takes the page `id` and any of `title`, `markdown`, `expires_at`
+(or `null`) and `status` (`"active"` or `"paused"`). New Markdown replaces the
+whole page.
 
 ## Verifying the encryption
 

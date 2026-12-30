@@ -77,6 +77,10 @@ URL and a description; no repo file required.
 **One line:** Share a password, API key or token as a link that opens once
 and then destroys itself. Encrypted in the client before it is sent.
 
+**Pages, for listings with room for a second line:** Publish Markdown as a
+mobile-friendly web page with a short share URL. Anyone with the link can read a
+page, so secrets go in a secret link.
+
 **The caveat, which belongs in every listing:** the plaintext passes through
 the assistant's context, because a model has to see a secret in order to
 create one. This protects it in transit, at rest, and by making the link

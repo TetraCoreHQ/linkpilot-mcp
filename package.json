@@ -1,8 +1,8 @@
 {
   "name": "@uselinkpilot/mcp",
   "mcpName": "io.github.TetraCoreHQ/linkpilot-mcp",
-  "version": "0.1.6",
-  "description": "MCP server for LinkPilot: short links and end-to-end encrypted one-time secret links, for AI assistants",
+  "version": "0.1.7",
+  "description": "MCP server for LinkPilot: short links, hosted Markdown pages and end-to-end encrypted one-time secret links, for AI assistants",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -61,6 +61,7 @@
     "share-secret",
     "url-shortener",
     "short-links",
+    "markdown",
     "ai",
     "agent",
     "claude"
