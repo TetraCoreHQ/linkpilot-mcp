@@ -4,7 +4,10 @@
  * copied from a live response, because the routes were not deployed when this
  * was written.
  */
-import { describe, it, expect } from "vitest";
+import { mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, describe, it, expect } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { LinkPilot, API_KEY_PREFIX, DEFAULT_BASE_URL } from "@uselinkpilot/sdk";
@@ -25,6 +28,8 @@ const PAGE = {
   view_count: 1,
   last_viewed_at: null,
   scan_status: "clean",
+  domain: null,
+  has_passphrase: false,
   created_at: "2026-12-30T00:00:00Z",
   updated_at: "2026-12-30T00:00:00Z",
 };
@@ -183,6 +188,17 @@ describe("page tools: bad input never reaches the network", () => {
     ["update_page", { id: "pg_1" }],
     ["update_page", { id: "pg_1", status: "live" }],
     ["delete_page", {}],
+    ["create_page", { ...ok, passphrase: "abc" }],
+    ["create_page", { ...ok, passphrase: "x".repeat(129) }],
+    ["create_page", { ...ok, passphrase: null }],
+    ["create_page", { ...ok, domain: "https://docs.example.com" }],
+    ["create_page", { ...ok, domain: "" }],
+    ["update_page", { id: "pg_1", passphrase: "abc" }],
+    ["update_page", { id: "pg_1", domain: "docs.example.com/x" }],
+    ["get_page_analytics", {}],
+    ["get_page_analytics", { id: "pg_1", days: 0 }],
+    ["get_page_analytics", { id: "pg_1", days: 366 }],
+    ["get_page_analytics", { id: "pg_1", days: 1.5 }],
   ])("%s rejects case %#", async (name, args) => {
     const { calls, call } = await harness({ body: PAGE });
     expect((await call(name, args)).isError).toBe(true);
@@ -222,5 +238,273 @@ describe("page tools: API errors read the same as SDK errors", () => {
     const res = await call("create_page", create);
     expect(res.isError).toBe(true);
     expect(res.text).toContain(message);
+  });
+});
+
+describe("page tools: custom domains and passphrases", () => {
+  const PASS = "correct-horse-battery";
+  const LOCKED = {
+    ...PAGE,
+    url: "https://docs.example.com/abc",
+    domain: "docs.example.com",
+    has_passphrase: true,
+  };
+
+  it("sends both on create, reports both, and never repeats the passphrase", async () => {
+    const { calls, call } = await harness({ status: 201, body: LOCKED });
+    const res = await call("create_page", {
+      title: "t",
+      markdown: "m",
+      domain: "docs.example.com",
+      passphrase: PASS,
+    });
+    expect(calls[0]?.body).toEqual({
+      title: "t",
+      markdown: "m",
+      domain: "docs.example.com",
+      passphrase: PASS,
+    });
+    expect(res.text).toContain(LOCKED.url);
+    expect(res.text).toContain("domain docs.example.com");
+    expect(res.text).toContain("passphrase required");
+    expect(res.text).toMatch(/different channel/i);
+    expect(res.text).not.toMatch(/anyone with the link/i);
+    expect(res.text).not.toContain(PASS);
+  });
+
+  it("warns when the API does not confirm the passphrase", async () => {
+    const { call } = await harness({ status: 201, body: PAGE });
+    const { text } = await call("create_page", { title: "t", markdown: "m", passphrase: PASS });
+    expect(text).toMatch(/did not confirm the passphrase/i);
+    expect(text).not.toContain(PASS);
+  });
+
+  it("sets both on update", async () => {
+    const { calls, call } = await harness({ body: LOCKED });
+    const res = await call("update_page", {
+      id: "pg_1",
+      domain: "docs.example.com",
+      passphrase: PASS,
+    });
+    expect(calls[0]?.body).toEqual({ domain: "docs.example.com", passphrase: PASS });
+    expect(res.text).toContain("passphrase required");
+    expect(res.text).not.toContain(PASS);
+  });
+
+  it("passes null through on update to detach and remove", async () => {
+    const { calls, call } = await harness({ body: PAGE });
+    const res = await call("update_page", { id: "pg_1", domain: null, passphrase: null });
+    expect(calls[0]?.body).toEqual({ domain: null, passphrase: null });
+    expect(res.isError).toBe(false);
+    expect(res.text).toMatch(/anyone with the link can read it/i);
+    expect(res.text).not.toContain("WARNING");
+  });
+
+  it("shows both in get_page and list_pages", async () => {
+    const one = await harness({ body: LOCKED });
+    const got = (await one.call("get_page", { id: "pg_1" })).text;
+    const many = await harness({ body: { data: [LOCKED], next_cursor: null } });
+    for (const text of [got, (await many.call("list_pages")).text]) {
+      expect(text).toContain("domain docs.example.com");
+      expect(text).toContain("passphrase required");
+    }
+  });
+
+  it("does not repeat a rejected passphrase", async () => {
+    const { calls, call } = await harness({ body: PAGE });
+    const long = "secretish".repeat(20);
+    const res = await call("create_page", { title: "t", markdown: "m", passphrase: long });
+    expect(res.isError).toBe(true);
+    expect(res.text).not.toContain("secretish");
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("get_page_analytics", () => {
+  const STATS = {
+    page_id: "pg_1",
+    days: 30,
+    history_days: null,
+    since: "2026-12-01T00:00:00+00:00",
+    total_views: 42,
+    unique_visitors: 30,
+    daily: [
+      { date: "2026-12-01", views: 3, visitors: 2 },
+      { date: "2026-12-02", views: 39, visitors: 28 },
+    ],
+    countries: [{ name: "US", views: 40 }, { name: "unknown", views: 2 }],
+    referrers: [{ name: "direct", views: 42 }],
+    devices: [{ name: "mobile", views: 42 }],
+    browsers: [{ name: "Safari", views: 42 }],
+    operating_systems: [],
+  };
+
+  it("defaults to 30 days and returns a summary plus the raw JSON", async () => {
+    const { calls, client, call } = await harness({ body: STATS });
+    const { isError, text } = await call("get_page_analytics", { id: "a/b" });
+    expect(calls[0]).toMatchObject({
+      url: `${DEFAULT_BASE_URL}/pages/a%2Fb/analytics?days=30`,
+      method: "GET",
+    });
+    expect(isError).toBe(false);
+    expect(text).toContain("Views: 42");
+    expect(text).toContain("Unique visitors: 30");
+    expect(text).toContain("Busiest day: 2026-12-02, 39 views");
+    expect(text).toContain("Countries: US 40, unknown 2");
+    expect(text).toContain("Operating systems: none");
+    expect(text).not.toContain("were requested");
+    expect(JSON.parse(text.split("Raw JSON:\n")[1] ?? "")).toEqual(STATS);
+    const tool = (await client.listTools()).tools.find((t) => t.name === "get_page_analytics");
+    expect(tool?.annotations?.readOnlyHint).toBe(true);
+  });
+
+  it("says when the plan shortened the window, and copes with no views", async () => {
+    const { calls, call } = await harness({
+      body: {
+        ...STATS,
+        days: 7,
+        history_days: 7,
+        total_views: 0,
+        daily: [{ date: "2026-12-30", views: 0, visitors: 0 }],
+      },
+    });
+    const { text } = await call("get_page_analytics", { id: "pg_1", days: 90 });
+    expect(calls[0]?.url).toContain("days=90");
+    expect(text).toContain("90 days were requested; the plan keeps 7 days of history.");
+    expect(text).not.toContain("Busiest day");
+  });
+});
+
+describe("upload_page_image", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "linkpilot-mcp-"));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+  const MAX = 5 * 1024 * 1024;
+  const IMAGE = {
+    id: "img_1",
+    url: "https://img.example.test/page-image/img_1.png",
+    markdown: "![chart](https://img.example.test/page-image/img_1.png)",
+    content_type: "image/png",
+    bytes: PNG.length,
+  };
+  const file = (name: string, bytes: Buffer | string) => {
+    const full = path.join(dir, name);
+    writeFileSync(full, bytes);
+    return full;
+  };
+
+  it("uploads a file by path, named after the file, and returns the snippet", async () => {
+    const { calls, call } = await harness({ status: 201, body: IMAGE });
+    const res = await call("upload_page_image", { path: file("chart.png", PNG) });
+    expect(calls[0]).toMatchObject({
+      url: `${DEFAULT_BASE_URL}/pages/images`,
+      method: "POST",
+      body: { data: PNG.toString("base64"), filename: "chart.png" },
+    });
+    expect(res.isError).toBe(false);
+    expect(res.text).toContain(IMAGE.markdown);
+    expect(res.text).toMatch(/put this in the page's markdown/i);
+  });
+
+  it.each([
+    ["PNG", PNG],
+    ["JPEG", Buffer.from([0xff, 0xd8, 0xff, 0xe0])],
+    ["GIF87a", Buffer.from("GIF87a..")],
+    ["GIF89a", Buffer.from("GIF89a..")],
+    ["WebP", Buffer.from("RIFF\0\0\0\0WEBPVP8 ")],
+    ["exactly 5 MB", Buffer.concat([PNG, Buffer.alloc(MAX - PNG.length)])],
+  ])("accepts base64 %s", async (_name, bytes) => {
+    const { calls, call } = await harness({ status: 201, body: IMAGE });
+    const res = await call("upload_page_image", { data_base64: bytes.toString("base64") });
+    expect(res.isError).toBe(false);
+    expect(calls[0]?.body).toEqual({ data: bytes.toString("base64") });
+  });
+
+  it("accepts a data URL and an explicit filename", async () => {
+    const { calls, call } = await harness({ status: 201, body: IMAGE });
+    await call("upload_page_image", {
+      data_base64: `data:image/png;base64,${PNG.toString("base64")}`,
+      filename: "q3.png",
+    });
+    expect(calls[0]?.body).toEqual({ data: PNG.toString("base64"), filename: "q3.png" });
+  });
+
+  const big = path.join(dir, "big.png");
+  writeFileSync(big, PNG);
+  truncateSync(big, MAX + 1);
+
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ["neither input", {}, /exactly one of path or data_base64/],
+    ["both inputs", { path: file("b.png", PNG), data_base64: PNG.toString("base64") }, /exactly one/],
+    ["a missing file", { path: path.join(dir, "nope.png") }, /No file at/],
+    ["a folder", { path: dir }, /Not a file/],
+    ["an empty file", { path: file("empty.png", "") }, /empty/],
+    ["SVG named .png", { path: file("x.png", "<svg xmlns='http://www.w3.org/2000/svg'/>") }, /PNG, JPEG, GIF or WebP.*SVG/],
+    ["a text file", { path: file("keys.txt", "API_KEY=hunter2") }, /not a PNG/],
+    ["RIFF that is not WebP", { data_base64: Buffer.from("RIFF\0\0\0\0WAVEfmt ").toString("base64") }, /not a PNG/],
+    ["a file over 5 MB", { path: big }, /larger than 5 MB/],
+    ["base64 over 5 MB", { data_base64: Buffer.concat([PNG, Buffer.alloc(MAX)]).toString("base64") }, /larger than 5 MB/],
+    ["broken base64", { data_base64: "not base64!" }, /not valid base64/],
+  ])("refuses %s without sending anything", async (_name, args, message) => {
+    const { calls, call } = await harness({ status: 201, body: IMAGE });
+    const res = await call("upload_page_image", args);
+    expect(res.isError).toBe(true);
+    expect(res.text).toMatch(message);
+    expect(res.text).not.toContain("hunter2");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("explains a full storage quota as a plan limit", async () => {
+    const message = "This workspace has used its file storage.";
+    const { call } = await harness({
+      status: 402,
+      body: { error: { code: "plan_limit", message, upgrade_url: "https://uselinkpilot.com/pricing" } },
+    });
+    const res = await call("upload_page_image", { data_base64: PNG.toString("base64") });
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain(message);
+    expect(res.text).toMatch(/plan limit/i);
+    expect(res.text).toContain("https://uselinkpilot.com/pricing");
+  });
+});
+
+describe("page tools: a key without the scope", () => {
+  it.each([
+    ["get_page_analytics", { id: "pg_1" }, "pages.read"],
+    ["create_page", { title: "t", markdown: "m" }, "pages.write"],
+  ])("%s says which scope is missing and where to choose it", async (name, args, scope) => {
+    const { call } = await harness({
+      status: 403,
+      body: { error: { code: "forbidden", message: `This API key needs the ${scope} scope.` } },
+    });
+    const res = await call(name, args);
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain("(forbidden, HTTP 403)");
+    expect(res.text).toContain(`does not have the ${scope} scope`);
+    expect(res.text).toContain("under API keys");
+    expect(res.text).not.toContain("unknown_error");
+  });
+
+  it("names the scope even when the API's message does not", async () => {
+    const { call } = await harness({
+      status: 403,
+      body: { error: { code: "forbidden", message: "This API key can only send conversion events." } },
+    });
+    expect((await call("list_pages")).text).toContain("does not have the pages.read scope");
+    expect((await call("delete_page", { id: "pg_1" })).text).toContain(
+      "does not have the pages.write scope",
+    );
+    expect((await call("whoami")).text).toContain("its scopes do not allow this");
+  });
+
+  it("leaves a 403 plan_required as a plan limit", async () => {
+    const { call } = await harness({
+      status: 403,
+      body: { error: { code: "plan_required", message: "Not on this plan." } },
+    });
+    const { text } = await call("list_pages");
+    expect(text).toMatch(/plan limit/i);
+    expect(text).not.toMatch(/scope/i);
   });
 });

@@ -28,10 +28,11 @@ import { LinkPilot } from "@uselinkpilot/sdk";
 import type { CreatedSecret, CreateSecretInput } from "@uselinkpilot/sdk";
 import { z } from "zod";
 import { describeError } from "./errors.js";
-import type { PagesClient, PageSummary, UpdatePageBody } from "./pages.js";
+import { loadImage } from "./images.js";
+import type { NamedViews, PageAnalytics, PagesClient, PageSummary, UpdatePageBody } from "./pages.js";
 
 export const SERVER_NAME = "linkpilot";
-export const SERVER_VERSION = "0.1.7";
+export const SERVER_VERSION = "0.1.8";
 
 /** A tool result. `isError` is what tells the assistant not to trust the text. */
 type Result = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
@@ -425,11 +426,16 @@ export function createServer(client: LinkPilot, pages?: PagesClient): McpServer 
 const pageTitle = z.string().min(1).max(200);
 const pageMarkdown = z.string().min(1).max(100_000);
 const pageExpiry = z.iso.datetime({ offset: true });
+const pageDomain = z
+  .string()
+  .max(253)
+  .regex(/^[^\s/:@]+$/, "Send only the hostname, for example docs.example.com.");
+const pagePassphrase = z.string().min(4).max(128);
 const pageId = z.string().min(1).describe("The page's id, from create_page or list_pages.");
 
 const MARKDOWN_RULES =
   "Raw HTML and scripts are not rendered. Links must be http(s), mailto or tel. " +
-  "Images need an https address; there is no upload.";
+  "Images need an https address; upload_page_image hosts an image file and returns one.";
 
 /** The facts about a page worth repeating after any call that returns one. */
 function pageFacts(p: PageSummary): string {
@@ -438,8 +444,51 @@ function pageFacts(p: PageSummary): string {
     `${p.view_count} view${p.view_count === 1 ? "" : "s"}`,
     p.expires_at ? `expires ${p.expires_at}` : "no expiry",
   ];
+  if (p.domain) bits.push(`domain ${p.domain}`);
+  if (p.has_passphrase) bits.push("passphrase required");
   if (p.scan_status !== "clean") bits.push(`link check ${p.scan_status}`);
   return `id ${p.id}\n  ${bits.join(" | ")}`;
+}
+
+/** Who can read a page, for the model to pass on. Never includes the passphrase. */
+function pageAccess(p: PageSummary, passphraseSent: boolean): string {
+  if (p.has_passphrase) {
+    return (
+      "A reader needs the passphrase as well as the link. Send the passphrase over a " +
+      "different channel than the link."
+    );
+  }
+  return passphraseSent
+    ? "WARNING: the API did not confirm the passphrase, so treat the page as open to anyone " +
+        "with the link and tell the user."
+    : "Anyone with the link can read it.";
+}
+
+function analyticsText(a: PageAnalytics, requestedDays: number): string {
+  const list = (label: string, rows: NamedViews[]) =>
+    `${label}: ${rows.length ? rows.map((r) => `${r.name} ${r.views}`).join(", ") : "none"}`;
+  const busiest = a.daily.reduce<PageAnalytics["daily"][number] | undefined>(
+    (best, d) => (d.views > (best?.views ?? 0) ? d : best),
+    undefined,
+  );
+  return [
+    `Page ${a.page_id}, last ${a.days} day${a.days === 1 ? "" : "s"} (since ${a.since})`,
+    ...(a.days < requestedDays
+      ? [`${requestedDays} days were requested; the plan keeps ${a.history_days ?? a.days} days of history.`]
+      : []),
+    "",
+    `Views: ${a.total_views}`,
+    `Unique visitors: ${a.unique_visitors}`,
+    ...(busiest ? [`Busiest day: ${busiest.date}, ${busiest.views} views`] : []),
+    list("Countries", a.countries),
+    list("Referrers", a.referrers),
+    list("Devices", a.devices),
+    list("Browsers", a.browsers),
+    list("Operating systems", a.operating_systems),
+    "",
+    "Raw JSON:",
+    JSON.stringify(a),
+  ].join("\n");
 }
 
 function registerPageTools(server: McpServer, pages: PagesClient): void {
@@ -452,8 +501,8 @@ function registerPageTools(server: McpServer, pages: PagesClient): void {
         "Use it for anything too long or too structured for a text message: a report, a long " +
         "email, notes, a table. Give the user the URL from the result. " +
         "A page is NOT private: search engines are told not to index it, but anyone with the " +
-        "link can read it. Never put a password, API key or other secret in a page; use " +
-        "create_secret_link for that. " +
+        "link can read it unless you set a passphrase. Never put a password, API key or other " +
+        "secret in a page, even with a passphrase; use create_secret_link for that. " +
         MARKDOWN_RULES +
         " Expiry depends on the plan: Free keeps a page up to 7 days, Pro up to 90, Team up to " +
         "365; agency and enterprise plans need no expiry. With no expiry given, the page gets " +
@@ -476,6 +525,19 @@ function registerPageTools(server: McpServer, pages: PagesClient): void {
             'Exact expiry in the future, ISO 8601 with a time zone, for example "2027-03-01T17:00:00Z". ' +
               "Send this or expires_in_days, not both.",
           ),
+        domain: pageDomain
+          .optional()
+          .describe(
+            "Hostname of a verified custom domain in the workspace, for example " +
+              '"docs.example.com". The page also keeps its shrd.link address. The path is always ' +
+              "generated. Omit for shrd.link.",
+          ),
+        passphrase: pagePassphrase
+          .optional()
+          .describe(
+            "Readers must type this to open the page, 4 to 128 characters. Set one only if the " +
+              "user asks. It is never returned, so make sure the user has it.",
+          ),
       },
       annotations: {
         readOnlyHint: false,
@@ -494,10 +556,12 @@ function registerPageTools(server: McpServer, pages: PagesClient): void {
           markdown: args.markdown,
           ...(args.expires_at !== undefined ? { expires_at: args.expires_at } : {}),
           ...(args.expires_in_days !== undefined ? { expires_in_days: args.expires_in_days } : {}),
+          ...(args.domain !== undefined ? { domain: args.domain } : {}),
+          ...(args.passphrase !== undefined ? { passphrase: args.passphrase } : {}),
         });
         return (
           `Page created. Give the user this URL:\n\n${page.url}\n\n${pageFacts(page)}\n\n` +
-          "Anyone with the link can read it."
+          pageAccess(page, args.passphrase !== undefined)
         );
       }),
   );
@@ -507,7 +571,8 @@ function registerPageTools(server: McpServer, pages: PagesClient): void {
     {
       title: "List pages",
       description:
-        "List the Markdown pages on the account with their URL, state, view count and expiry. " +
+        "List the Markdown pages on the account with their URL, state, view count, expiry, custom " +
+        "domain and whether a passphrase is set. " +
         "The Markdown is not included; use get_page to read it.",
       inputSchema: {
         limit: z
@@ -548,7 +613,8 @@ function registerPageTools(server: McpServer, pages: PagesClient): void {
     {
       title: "Get a page",
       description:
-        "Read one page: its URL, title, state, view count, expiry and full Markdown. " +
+        "Read one page: its URL, title, state, view count, expiry, custom domain, whether a " +
+        "passphrase is set, and full Markdown. The passphrase itself is never returned. " +
         "Call it before update_page when changing part of a page, because an update replaces " +
         "the whole Markdown.",
       inputSchema: { id: pageId },
@@ -572,13 +638,14 @@ function registerPageTools(server: McpServer, pages: PagesClient): void {
     {
       title: "Update a page",
       description:
-        "Change a page's title, Markdown or expiry, or pause and resume it. The URL stays the " +
-        "same. Send only the fields to change. New Markdown REPLACES the whole page, so call " +
+        "Change a page's title, Markdown, expiry, custom domain or passphrase, or pause and " +
+        "resume it. The URL stays the same unless the domain changes, and the shrd.link address " +
+        "always keeps working. Send only the fields to change. New Markdown REPLACES the whole page, so call " +
         "get_page first to edit part of it. " +
         MARKDOWN_RULES +
         " A content edit checks every address the page links to again: if one is flagged as " +
         "unsafe the call fails and the page is taken offline until an edit passes, so tell the " +
-        "user and fix the link. Anyone with the link can read the page, so never add a secret.",
+        "user and fix the link. Never add a password, API key or other secret to a page.",
       inputSchema: {
         id: pageId,
         title: pageTitle.optional().describe("New title, 1 to 200 characters."),
@@ -596,6 +663,20 @@ function registerPageTools(server: McpServer, pages: PagesClient): void {
           .enum(["active", "paused"])
           .optional()
           .describe('"paused" takes the page offline; "active" puts it back.'),
+        domain: pageDomain
+          .nullable()
+          .optional()
+          .describe(
+            "Hostname of a verified custom domain in the workspace. null detaches the current " +
+              "domain, so the page is on shrd.link only.",
+          ),
+        passphrase: pagePassphrase
+          .nullable()
+          .optional()
+          .describe(
+            "New passphrase readers must type, 4 to 128 characters. null removes it, so anyone " +
+              "with the link can read the page.",
+          ),
       },
       annotations: {
         readOnlyHint: false,
@@ -612,12 +693,20 @@ function registerPageTools(server: McpServer, pages: PagesClient): void {
           ...(args.markdown !== undefined ? { markdown: args.markdown } : {}),
           ...(args.expires_at !== undefined ? { expires_at: args.expires_at } : {}),
           ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(args.domain !== undefined ? { domain: args.domain } : {}),
+          ...(args.passphrase !== undefined ? { passphrase: args.passphrase } : {}),
         };
         if (Object.keys(body).length === 0) {
-          throw new Error("Nothing to change. Send title, markdown, expires_at or status.");
+          throw new Error(
+            "Nothing to change. Send title, markdown, expires_at, status, domain or passphrase.",
+          );
         }
         const page = await pages.update(args.id, body);
-        return `Page updated:\n\n${page.url}\n\n${page.title}\n${pageFacts(page)}`;
+        const access =
+          args.passphrase !== undefined
+            ? `\n\n${pageAccess(page, args.passphrase !== null)}`
+            : "";
+        return `Page updated:\n\n${page.url}\n\n${page.title}\n${pageFacts(page)}${access}`;
       }),
   );
 
@@ -640,6 +729,87 @@ function registerPageTools(server: McpServer, pages: PagesClient): void {
       attempt(async () => {
         await pages.delete(args.id);
         return `Page ${args.id} deleted. Its URL no longer works.`;
+      }),
+  );
+
+  server.registerTool(
+    "get_page_analytics",
+    {
+      title: "Get page analytics",
+      description:
+        "Show how often a page was viewed: total views, unique visitors, views per day, and the " +
+        "top countries, referrers, devices, browsers and operating systems. Returns a summary " +
+        "and the raw JSON, which has every day. How far back it goes depends on the plan; Free " +
+        "has 7 days.",
+      inputSchema: {
+        id: pageId,
+        days: z
+          .number()
+          .int()
+          .min(1)
+          .max(365)
+          .default(30)
+          .describe("How many days to cover, 1 to 365. Default 30."),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      attempt(async () => analyticsText(await pages.analytics(args.id, args.days), args.days)),
+  );
+
+  server.registerTool(
+    "upload_page_image",
+    {
+      title: "Upload an image for a page",
+      description:
+        "Host an image so a page can show it. Accepts PNG, JPEG, GIF or WebP up to 5 MB; SVG is " +
+        "refused. Returns the image URL and a Markdown snippet. Put that snippet in the page's " +
+        "Markdown with create_page or update_page: uploading alone does not add the image to a " +
+        "page, and an image that no page uses is deleted after about a day. Anyone with the " +
+        "image URL can see the image, even if the page has a passphrase. Images count toward " +
+        "the workspace's file storage.",
+      inputSchema: {
+        path: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Absolute path of an image file on the machine this server runs on. Send this or " +
+              "data_base64, not both.",
+          ),
+        data_base64: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("The image content as base64. Send this or path, not both."),
+        filename: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'File name, for example "sales-chart.png". Its name part becomes the image\'s alt ' +
+              "text. Defaults to the name in path.",
+          ),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async (args) =>
+      attempt(async () => {
+        const image = await pages.uploadImage(await loadImage(args));
+        return (
+          `Image uploaded:\n\n${image.url}\n\n` +
+          `Put this in the page's Markdown where the image should appear:\n\n${image.markdown}`
+        );
       }),
   );
 }
